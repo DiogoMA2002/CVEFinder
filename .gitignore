@@ -63,8 +63,11 @@ Thumbs.db
 inventario.xlsx
 inventory.csv
 cisco_inventory.csv
+cisco_cve_cache(old).json
 cisco_cve_cache.json
 cisco_inventory(OLD).csv
+advisories_cache.json
+
 
 # Output Reports
 cve_results.csv

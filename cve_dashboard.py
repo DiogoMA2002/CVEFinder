@@ -6,6 +6,10 @@ import streamlit as st
 st.set_page_config(page_title='Cisco CVE Dashboard', page_icon='🛡️', layout='wide')
 ROOT = Path(__file__).resolve().parent
 FIELDS = ['id','hostname','model','firmware','product_family','mapping_status','advisory_id','cve','title','severity','cvss_score','published','last_updated','fixed_version','vulnerability_status','scan_status','match_reason','query_errors','advisory_url','csaf_url']
+EXTRA = ['reason_code','affected_range','affected_version_min','affected_version_max',
+         'affected_version_max_inclusive','fix_available','remediation','workaround',
+         'evidence_source','evidence_detail','confidence','remediation_source']
+FIELDS += EXTRA
 REQUIRED = {'id','hostname','model','firmware','cve','vulnerability_status','scan_status'}
 STATUS = ['VULNERABLE','POTENTIALLY_VULNERABLE','NOT_AFFECTED','NO_MATCHES_FOUND','UNKNOWN','SCAN_ERROR']
 SEVERITY = ['CRITICAL','HIGH','MEDIUM','LOW','UNKNOWN']
@@ -18,7 +22,7 @@ def normalize(df):
     for col in FIELDS:
         if col not in df: df[col] = ''
         df[col] = df[col].fillna('').astype(str).str.strip()
-    for col in ['severity','vulnerability_status','scan_status']:
+    for col in ['severity','vulnerability_status','scan_status','confidence','fix_available']:
         df[col] = df[col].str.upper().replace('', 'UNKNOWN')
     df['severity'] = df['severity'].replace({'INFORMATIONAL':'UNKNOWN','MODERATE':'MEDIUM'})
     df['cvss_score'] = pd.to_numeric(df['cvss_score'], errors='coerce')
@@ -49,7 +53,8 @@ def cve_view(frame):
         advisory_id=('advisory_id',combine), title=('title',combine),
         severity=('severity',combine), cvss_score=('cvss_score','max'),
         vulnerability_status=('vulnerability_status',combine),
-        fixed_version=('fixed_version',combine), scan_status=('scan_status',combine),
+        fixed_version=('fixed_version',combine), fix_available=('fix_available',combine),
+        confidence=('confidence',combine), affected_range=('affected_range',combine), scan_status=('scan_status',combine),
         advisory_url=('advisory_url',lambda x: next((v for v in x if v), ''))
     ).reset_index()
     cols = list(grouped.columns)
@@ -67,20 +72,22 @@ def render_results(frame, key, show_device=True):
                 cve_count=part.loc[part.valid_cve,'cve'].nunique(), cves=combine(part.loc[part.valid_cve,'cve']),
                 severity=combine(part.severity), cvss_score=part.cvss_score.max(),
                 vulnerability_status=combine(part.vulnerability_status), fixed_version=combine(part.fixed_version),
+                fix_available=combine(part.fix_available), confidence=combine(part.confidence),
                 advisory_url=next((v for v in part.advisory_url if v), ''), _key=aid))
         table = pd.DataFrame(rows).sort_values('cvss_score', ascending=False, na_position='last')
         st.caption(f'{len(table)} grupos de advisories; CVEs distintos por grupo. Estados e severidades divergentes são preservados.')
-        columns = ['device','advisory_id','title','cve_count','severity','cvss_score','vulnerability_status','fixed_version','advisory_url']
+        columns = ['device','advisory_id','title','cve_count','severity','cvss_score','vulnerability_status','fixed_version','fix_available','confidence','advisory_url']
         if not show_device: columns.remove('device')
         st.dataframe(table[columns], hide_index=True, use_container_width=True, column_config={**link, 'cve_count':'N.º de CVEs'})
         options = list(zip(table.device, table._key))
         chosen = st.selectbox('Selecionar advisory para expandir', options, format_func=lambda x: f'{x[0]} — {x[1]}', key=key+'_advisory')
         part = groups.get_group(chosen)
         with st.expander(f'{combine(part.title) or chosen[1]} — {part.loc[part.valid_cve,"cve"].nunique()} CVEs', expanded=True):
-            st.dataframe(part[['cve','severity','cvss_score','vulnerability_status','fixed_version','scan_status','match_reason','advisory_url','csaf_url']].drop_duplicates(), hide_index=True, use_container_width=True, column_config=link)
+            st.dataframe(part[['cve','severity','cvss_score','vulnerability_status','fixed_version','scan_status','match_reason','confidence','fix_available','affected_range','advisory_url','csaf_url']].drop_duplicates(), hide_index=True, use_container_width=True, column_config=link)
+        render_evidence(part, key+'_evidence')
     elif mode == 'By CVE':
         table = cve_view(frame).sort_values('cvss_score', ascending=False, na_position='last')
-        columns = ['device','cve','advisory_id','title','severity','cvss_score','vulnerability_status','fixed_version','scan_status']
+        columns = ['device','cve','advisory_id','title','severity','cvss_score','vulnerability_status','fixed_version','fix_available','confidence','affected_range','scan_status']
         if not show_device: columns.remove('device')
         st.caption('Uma linha por equipamento e CVE. Estados divergentes são apresentados em conjunto. As linhas sem CVE são preservadas.')
         st.dataframe(table[columns], hide_index=True, use_container_width=True)
@@ -94,6 +101,48 @@ def render_results(frame, key, show_device=True):
                 cve_count=valid.cve.nunique(), advisories=part.loc[part.advisory_id.ne(''),'advisory_id'].nunique(),
                 confirmed=len(confirmed), potential=len(potential), scan_status=combine(part.scan_status)))
         st.dataframe(pd.DataFrame(rows).sort_values(['confirmed','potential'],ascending=False), hide_index=True, use_container_width=True)
+
+
+
+FIX_LABELS = {'YES':'Correção identificada para o produto', 'NO':'Sem correção indicada pelo fabricante',
+              'UNKNOWN':'Disponibilidade desconhecida', 'ADVISORY_FIX_AVAILABLE':'Correção anunciada no advisory; aplicabilidade por confirmar',
+              'CONFLICTING':'Informação contraditória sobre a correção'}
+
+
+def render_evidence(frame, key):
+    details = frame[FIELDS + ['device']].drop_duplicates().reset_index(drop=True)
+    if details.empty:
+        return
+    idx = st.selectbox('Evidência individual', list(details.index),
+        format_func=lambda i: f"{details.loc[i,'device']} — {details.loc[i,'cve'] or 'Sem CVE'} — {details.loc[i,'advisory_id']} — {details.loc[i,'vulnerability_status']}", key=key)
+    r = details.loc[idx]
+    st.markdown('**'+str(r.title or r.advisory_id)+'**')
+    a,b,c = st.columns(3)
+    a.metric('Firmware instalado', r.firmware or '—')
+    b.metric('Aplicabilidade', r.vulnerability_status)
+    c.metric('Confiança do scanner', r.confidence)
+    st.write('Intervalo afetado:', r.affected_range or 'Não identificado')
+    if r.affected_version_min or r.affected_version_max:
+        st.write('Limites reportados:', r.affected_version_min or 'Não indicado', ' / ', r.affected_version_max or 'Não indicado', '| Máximo inclusivo:', r.affected_version_max_inclusive or 'Não indicado')
+    st.write('Correção:', FIX_LABELS.get(r.fix_available, r.fix_available))
+    st.write('Versão corrigida indicada:', r.fixed_version or 'Não indicada')
+    st.write('Fonte da correção:', r.remediation_source or 'Não indicada')
+    if r.vulnerability_status == 'NOT_AFFECTED':
+        st.info('O scanner classificou este CVE como não aplicável. Isto não garante que o firmware esteja livre de outros CVEs.')
+    else:
+        st.caption('Uma versão corrigida indicada não constitui, por si só, uma recomendação de atualização compatível. Valida o modelo e as condições no advisory.')
+    st.markdown('**Resolução e mitigações**')
+    st.write(r.remediation or 'Resolução não extraída.')
+    st.write('Workaround:', r.workaround or 'Não extraído (não significa que não exista).')
+    st.markdown('**Evidência da classificação**')
+    st.write('Código:', r.reason_code or 'Não disponível (resultado antigo ou sem classificação).')
+    st.write('Motivo:', r.match_reason or 'Não indicado')
+    st.write('Fonte:', r.evidence_source or 'Não indicada')
+    st.write(r.evidence_detail or 'Sem evidência textual extraída.')
+    st.write('Advisory:', r.advisory_url)
+    st.write('CSAF:', r.csaf_url)
+    if r.query_errors:
+        st.warning(r.query_errors)
 
 
 def safe_csv(df):
@@ -120,7 +169,7 @@ if raw.empty:
 with st.sidebar:
     st.header('Filtros')
     filters = {}
-    for col,label in [('device','Equipamento'),('model','Modelo'),('firmware','Firmware'),('severity','Severidade'),('vulnerability_status','Aplicabilidade'),('scan_status','Estado da pesquisa')]:
+    for col,label in [('device','Equipamento'),('model','Modelo'),('firmware','Firmware'),('severity','Severidade'),('vulnerability_status','Aplicabilidade'),('scan_status','Estado da pesquisa'),('confidence','Confiança'),('fix_available','Disponibilidade de correção'),('reason_code','Motivo da classificação')]:
         filters[col] = st.multiselect(label, sorted(raw[col].unique()))
     query = st.text_input('Pesquisar CVE, título ou advisory')
     hide = st.checkbox('Ocultar não afetados e linhas sem CVE', value=False)
@@ -129,7 +178,7 @@ for col, values in filters.items():
     if values: df = df[df[col].isin(values)]
 if query.strip():
     mask = pd.Series(False,index=df.index)
-    for col in ['cve','title','advisory_id']:
+    for col in ['cve','title','advisory_id','reason_code','fixed_version','affected_range']:
         mask |= df[col].str.contains(query.strip(),case=False,regex=False)
     df = df[mask]
 if hide: df = df[df['valid_cve'] & (df['vulnerability_status'] != 'NOT_AFFECTED')]
@@ -146,7 +195,7 @@ if raw.scan_status.isin(['PARTIAL','SCAN_ERROR']).any():
     st.warning('Existem pesquisas parciais ou com erro no ficheiro original. Consulta a secção Qualidade dos dados.')
 if raw.mapping_status.eq('candidate_generic').any():
     st.info('Existem correspondências genéricas de produto que precisam de validação.')
-summary,devices,findings,quality = st.tabs(['Visão geral','Equipamentos','Vulnerabilidades','Qualidade dos dados'])
+summary,devices,findings,remedies,quality = st.tabs(['Visão geral','Equipamentos','Vulnerabilidades','Correções e mitigações','Qualidade dos dados'])
 with summary:
     a,b = st.columns(2)
     with a:
@@ -180,13 +229,34 @@ with findings:
     choices = sorted(df.loc[df.valid_cve,'cve'].unique())
     if choices:
         cve = st.selectbox('Consultar evidências de um CVE',choices)
-        for _,r in df[df.cve==cve].iterrows():
-            with st.expander(f'{r.device} — {r.vulnerability_status} — {r.advisory_id}'):
-                st.write(r.title); st.write('Firmware instalado:',r.firmware); st.write('Correção indicada:',r.fixed_version or 'Não indicada'); st.write('Motivo:',r.match_reason or 'Não indicado')
-                st.write('Advisory:',r.advisory_url); st.write('CSAF:',r.csaf_url)
+        render_evidence(df[df.cve==cve], 'cve_evidence')
     st.download_button('Exportar resultados filtrados',safe_csv(df[FIELDS]),'cve_results_filtered.csv','text/csv')
+with remedies:
+    st.subheader('Correções e mitigações')
+    st.caption('Resultados candidatos por equipamento e advisory. A disponibilidade anunciada no advisory não confirma uma versão corrigida para o modelo instalado.')
+    candidates = df[df.vulnerability_status.isin(['VULNERABLE','POTENTIALLY_VULNERABLE'])].copy()
+    if candidates.empty:
+        st.info('Sem vulnerabilidades confirmadas ou potenciais nos filtros atuais.')
+    else:
+        rows = []
+        groups = advisory_groups(candidates)
+        for (device, aid), part in groups:
+            rows.append(dict(device=device, advisory_id=combine(part.advisory_id), title=combine(part.title),
+                cve_count=part.loc[part.valid_cve,'cve'].nunique(), firmware=combine(part.firmware),
+                cvss_score=part.cvss_score.max(), vulnerability_status=combine(part.vulnerability_status),
+                fixed_version=combine(part.fixed_version), fix_available=combine(part.fix_available),
+                confidence=combine(part.confidence), remediation_source=combine(part.remediation_source), _key=aid))
+        rem = pd.DataFrame(rows).sort_values('cvss_score',ascending=False,na_position='last')
+        st.dataframe(rem.drop(columns='_key'),hide_index=True,use_container_width=True)
+        chosen = st.selectbox('Consultar resolução por advisory', list(zip(rem.device,rem._key)), format_func=lambda x: f'{x[0]} — {x[1]}', key='rem_advisory')
+        render_evidence(groups.get_group(chosen), 'rem_evidence')
+        st.download_button('Exportar candidatos e correções',safe_csv(candidates[FIELDS]),'cve_remediation.csv','text/csv')
 with quality:
     st.subheader('Cobertura e erros do ficheiro original (sem filtros)')
     problems = raw[raw.scan_status.isin(['PARTIAL','SCAN_ERROR']) | raw.vulnerability_status.isin(['UNKNOWN','NO_MATCHES_FOUND']) | raw.mapping_status.eq('candidate_generic') | raw.query_errors.ne('')]
     st.dataframe(problems[['device','model','firmware','mapping_status','scan_status','vulnerability_status','query_errors','match_reason']].drop_duplicates(),hide_index=True,use_container_width=True)
+    st.subheader('Motivos e confiança das classificações')
+    st.dataframe(df.groupby(['reason_code','confidence','vulnerability_status'],dropna=False).size().rename('Registos').reset_index(),hide_index=True,use_container_width=True)
+    if not raw.reason_code.ne('').any():
+        st.warning('O CSV não contém motivos estruturados da V2. Executa novamente o checker atualizado para preencher os novos campos.')
     st.caption('NO_MATCHES_FOUND não significa ausência de vulnerabilidades. Os estados são os produzidos pelo scanner; este dashboard não valida firmware nem configurações.')

@@ -3,3 +3,4 @@ python-dotenv
 urllib3
 pandas
 streamlit
+beautifulsoup4
