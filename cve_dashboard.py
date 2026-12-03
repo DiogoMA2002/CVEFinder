@@ -30,6 +30,72 @@ def normalize(df):
 def pairs(df):
     return df[df['valid_cve']].drop_duplicates(['device','cve'])
 
+def combine(values):
+    return ', '.join(sorted({str(v) for v in values if pd.notna(v) and str(v).strip()}))
+
+
+def advisory_groups(frame):
+    frame = frame.copy()
+    frame['_advisory_key'] = frame['advisory_id'].where(frame['advisory_id'].ne(''), frame['advisory_url'])
+    missing = frame['_advisory_key'].eq('')
+    frame.loc[missing, '_advisory_key'] = 'Unidentified: ' + frame.loc[missing, 'title'] + ' | ' + frame.loc[missing, 'cve'] + ' | ' + frame.loc[missing, 'vulnerability_status']
+    return frame.groupby(['device', '_advisory_key'], sort=False, dropna=False)
+
+
+def cve_view(frame):
+    valid = frame[frame['valid_cve']]
+    grouped = valid.groupby(['device','cve'], sort=False).agg(
+        model=('model','first'), firmware=('firmware','first'),
+        advisory_id=('advisory_id',combine), title=('title',combine),
+        severity=('severity',combine), cvss_score=('cvss_score','max'),
+        vulnerability_status=('vulnerability_status',combine),
+        fixed_version=('fixed_version',combine), scan_status=('scan_status',combine),
+        advisory_url=('advisory_url',lambda x: next((v for v in x if v), ''))
+    ).reset_index()
+    cols = list(grouped.columns)
+    return pd.concat([grouped, frame.loc[~frame.valid_cve, cols].drop_duplicates()], ignore_index=True)
+
+
+def render_results(frame, key, show_device=True):
+    mode = st.radio('Modo de visualização', ['By Advisory','By CVE','By Device'], horizontal=True, key=key)
+    link = {'advisory_url': st.column_config.LinkColumn('Advisory oficial', display_text='Abrir')}
+    if mode == 'By Advisory':
+        groups = advisory_groups(frame)
+        rows = []
+        for (device, aid), part in groups:
+            rows.append(dict(device=device, advisory_id=combine(part.advisory_id), title=combine(part.title),
+                cve_count=part.loc[part.valid_cve,'cve'].nunique(), cves=combine(part.loc[part.valid_cve,'cve']),
+                severity=combine(part.severity), cvss_score=part.cvss_score.max(),
+                vulnerability_status=combine(part.vulnerability_status), fixed_version=combine(part.fixed_version),
+                advisory_url=next((v for v in part.advisory_url if v), ''), _key=aid))
+        table = pd.DataFrame(rows).sort_values('cvss_score', ascending=False, na_position='last')
+        st.caption(f'{len(table)} grupos de advisories; CVEs distintos por grupo. Estados e severidades divergentes são preservados.')
+        columns = ['device','advisory_id','title','cve_count','severity','cvss_score','vulnerability_status','fixed_version','advisory_url']
+        if not show_device: columns.remove('device')
+        st.dataframe(table[columns], hide_index=True, use_container_width=True, column_config={**link, 'cve_count':'N.º de CVEs'})
+        options = list(zip(table.device, table._key))
+        chosen = st.selectbox('Selecionar advisory para expandir', options, format_func=lambda x: f'{x[0]} — {x[1]}', key=key+'_advisory')
+        part = groups.get_group(chosen)
+        with st.expander(f'{combine(part.title) or chosen[1]} — {part.loc[part.valid_cve,"cve"].nunique()} CVEs', expanded=True):
+            st.dataframe(part[['cve','severity','cvss_score','vulnerability_status','fixed_version','scan_status','match_reason','advisory_url','csaf_url']].drop_duplicates(), hide_index=True, use_container_width=True, column_config=link)
+    elif mode == 'By CVE':
+        table = cve_view(frame).sort_values('cvss_score', ascending=False, na_position='last')
+        columns = ['device','cve','advisory_id','title','severity','cvss_score','vulnerability_status','fixed_version','scan_status']
+        if not show_device: columns.remove('device')
+        st.caption('Uma linha por equipamento e CVE. Estados divergentes são apresentados em conjunto. As linhas sem CVE são preservadas.')
+        st.dataframe(table[columns], hide_index=True, use_container_width=True)
+    else:
+        rows = []
+        for device, part in frame.groupby('device'):
+            valid = part[part.valid_cve]
+            confirmed = set(valid.loc[valid.vulnerability_status.eq('VULNERABLE'),'cve'])
+            potential = set(valid.loc[valid.vulnerability_status.eq('POTENTIALLY_VULNERABLE'),'cve']) - confirmed
+            rows.append(dict(device=device, model=combine(part.model), firmware=combine(part.firmware),
+                cve_count=valid.cve.nunique(), advisories=part.loc[part.advisory_id.ne(''),'advisory_id'].nunique(),
+                confirmed=len(confirmed), potential=len(potential), scan_status=combine(part.scan_status)))
+        st.dataframe(pd.DataFrame(rows).sort_values(['confirmed','potential'],ascending=False), hide_index=True, use_container_width=True)
+
+
 def safe_csv(df):
     df = df.copy()
     for col in df.select_dtypes(include=['object','string']).columns:
@@ -107,12 +173,10 @@ with devices:
     st.dataframe(base.sort_values(['Confirmados','Potenciais'],ascending=False),use_container_width=True)
     device = st.selectbox('Detalhes do equipamento',sorted(df.device.unique()))
     selected = df[df.device==device]
-    st.dataframe(selected[['cve','title','severity','cvss_score','vulnerability_status','fixed_version','scan_status','advisory_url']],hide_index=True,use_container_width=True,column_config={'advisory_url':st.column_config.LinkColumn('Advisory oficial',display_text='Abrir')})
+    render_results(selected, 'device_view', show_device=False)
 with findings:
     st.subheader('Resultados detalhados')
-    order = {s:i for i,s in enumerate(STATUS)}
-    view = df.assign(_rank=df.vulnerability_status.map(order).fillna(99)).sort_values(['_rank','cvss_score'],ascending=[True,False])
-    st.dataframe(view[['device','model','firmware','cve','severity','cvss_score','vulnerability_status','fixed_version','title','advisory_url']],hide_index=True,use_container_width=True,column_config={'advisory_url':st.column_config.LinkColumn('Advisory oficial',display_text='Abrir')})
+    render_results(df, 'findings_view')
     choices = sorted(df.loc[df.valid_cve,'cve'].unique())
     if choices:
         cve = st.selectbox('Consultar evidências de um CVE',choices)
