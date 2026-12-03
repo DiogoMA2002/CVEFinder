@@ -31,7 +31,7 @@ FIELDS = ['id','hostname','model','firmware','product_family','mapping_status',
           'match_reason','query_errors','advisory_url','csaf_url',
           'reason_code','affected_range','affected_version_min','affected_version_max',
           'affected_version_max_inclusive','fix_available','remediation','workaround',
-          'evidence_source','evidence_detail','confidence','remediation_source','remediation_type']
+          'evidence_source','evidence_detail','confidence','remediation_source','remediation_type','software_status','hardware_status','configuration_status','configuration_requirements','software_evidence','hardware_evidence','fixed_version_scope','planned_fixed_version']
 
 
 def as_list(value):
@@ -443,6 +443,125 @@ def product_records(tree):
     return records
 
 
+def notes_text(doc, title):
+    return '\n'.join(str(n.get('text','')) for n in (doc or {}).get('document',{}).get('notes',[]) if str(n.get('title','')).strip().casefold()==title.casefold())
+
+
+def scoped_family(row, text):
+    # Exact family labels from Cisco prose, not generic Small Business umbrella.
+    family=row.get('product_family','')
+    if identity_matches(row,text): return True
+    if family=='CBS350':
+        return bool(re.search(r'(?<!Small )\bBusiness 350 Series (?:Managed )?Switch(?:es)?\b',text,re.I))
+    if family.startswith('SG'):
+        return bool(re.search(r'(?<!Business )\b'+re.escape(family[2:])+r' Series (?:Smart(?: Plus)? |(?:Stackable )?Managed )?Switch(?:es)?\b',text,re.I)) or (family=='SG220' and bool(re.search(r'\b(?:Cisco )?(?:Small Business )?220 Series (?:Smart(?: Plus)? )?Switch(?:es)?\b',text,re.I)))
+    return False
+
+
+def explicit_list(text):
+    # Consume only consecutive standalone product lines after a colon.
+    lines=[]
+    for line in text.splitlines():
+        line=line.strip()
+        if not line:
+            if lines: break
+            continue
+        if not re.fullmatch(r'(?:Cisco )?(?:Small Business |Business )?\d{3}X? Series (?:Smart(?: Plus)? |(?:Stackable )?Managed )?Switch(?:es)?',line,re.I): break
+        lines.append(line)
+    return lines
+
+
+def ios_evidence(row, doc, cve, advisory):
+    fw=row['firmware']; ids=set()
+    def walk(branches, family=''):
+        for b in branches:
+            f=b.get('name','') if b.get('category')=='product_family' else family
+            p=b.get('product',{})
+            if f.strip().casefold() in {'ios','cisco ios','cisco ios software'} and p.get('name','').strip().casefold()==fw.casefold() and p.get('product_id'):
+                ids.add(p['product_id'])
+            walk(b.get('branches',[]),f)
+    walk((doc or {}).get('product_tree',{}).get('branches',[]))
+    states=set()
+    for v in (doc or {}).get('vulnerabilities',[]):
+        if v.get('cve','').upper()==cve.upper():
+            states.update(k for k,values in v.get('product_status',{}).items() if ids.intersection(values))
+    if states=={'known_affected'}: return 'AFFECTED','CSAF exact IOS release '+fw
+    if states and states <= {'known_not_affected','fixed','first_fixed'}: return 'NOT_AFFECTED','CSAF exact IOS release '+fw
+    if states: return 'UNKNOWN','Conflicting or unresolved CSAF states: '+', '.join(sorted(states))
+    if fw in as_list(advisory.get('iosRelease')) and cve in cve_ids(advisory,None): return 'CANDIDATE','Cisco Software Checker returned advisory for '+fw+'; CVE-specific status not established'
+    return 'UNKNOWN',''
+
+
+def enrich32(row,doc,cve,advisory,out):
+    vp=notes_text(doc,'Vulnerable Products'); fs=notes_text(doc,'Fixed Software'); nn=notes_text(doc,'Products Confirmed Not Vulnerable')
+    single=bool(cve and len(cve_ids(advisory,doc))==1)
+    out.update(software_status='UNKNOWN',hardware_status='UNKNOWN',configuration_status='UNKNOWN',configuration_requirements='',software_evidence='',hardware_evidence='',fixed_version_scope='PRODUCT_CANDIDATE' if out.get('fixed_version') else '',planned_fixed_version='')
+    if out['vulnerability_status'] in {'VULNERABLE','NOT_AFFECTED'}:
+        out['software_status']='AFFECTED' if out['vulnerability_status']=='VULNERABLE' else 'NOT_AFFECTED'
+        out['hardware_status']='MATCHED'
+    if row.get('query_method')=='os_version' and row.get('os_type','').lower()=='ios':
+        st,ev=ios_evidence(row,doc,cve,advisory); out.update(software_status=st,software_evidence=ev)
+        out['fixed_version_scope']='SOFTWARE_RELEASE_CANDIDATE' if out.get('fixed_version') else ''
+        # Hardware scope from explicit Catalyst list only; do not infer from OS.
+        if single and 'only products listed' in nn.lower() and re.search(r'following Cisco (?:products|devices)',vp,re.I):
+            lines=[l.strip() for l in vp.splitlines() if l.strip().startswith(('Catalyst ','Cisco Catalyst '))]
+            if lines and all(re.fullmatch(r'(?:Cisco )?Catalyst [A-Za-z0-9 -]+',l) for l in lines):
+                fam=row.get('product_family','').replace('WS-C','')
+                if any(re.search(r'\b'+re.escape(fam)+r'\b',l,re.I) for l in lines):
+                    out.update(hardware_status='MATCHED',hardware_evidence=' | '.join(lines))
+                elif all(re.search(r'Catalyst \d{4}',l) for l in lines):
+                    # No automatic exclusion: other hardware may be listed elsewhere.
+                    out.update(hardware_status='REVIEW_EXCLUDED_FROM_LIST',hardware_evidence=' | '.join(lines))
+        if st=='AFFECTED' and out['vulnerability_status']=='POTENTIALLY_VULNERABLE':
+            out.update(reason_code='IOS_RELEASE_AFFECTED_HARDWARE_REVIEW',match_reason='Versão IOS afetada no CSAF; âmbito do hardware e configuração por validar',confidence='MEDIUM')
+        if st=='AFFECTED' and out['hardware_status']=='MATCHED' and 'regardless of device configuration' in vp.lower() and single:
+            out.update(vulnerability_status='VULNERABLE',reason_code='IOS_RELEASE_AND_HARDWARE_MATCH',configuration_status='NOT_REQUIRED',evidence_source='Cisco CSAF',evidence_detail=ev+' | '+out['hardware_evidence'],confidence='HIGH',match_reason='Versão IOS e família de hardware afetadas; advisory indica independência da configuração')
+    # Scoped prose: explicit version followed by standalone product list.
+    if single and row.get('query_method')=='product':
+        hits=[]; fixes=[]; planned=[]
+        for m in re.finditer(r'(?im)^.*?following Cisco products if they are running (?:a )?firmware (?:release |version[s]? )?(?:earlier than|prior to|before) (\d+(?:\.\d+){1,5}):[ \t]*\r?\n',vp):
+            ls=explicit_list(vp[m.end():]);
+            if any(scoped_family(row,l) for l in ls): hits.append(('<',m[1],m[0].strip()+' '+ ' | '.join(ls)))
+        for m in re.finditer(r'(?im)^.*?following Cisco products if they are running firmware Release (\d+(?:\.\d+){1,5}) or earlier:[ \t]*\r?\n',vp):
+            ls=explicit_list(vp[m.end():]);
+            if any(scoped_family(row,l) for l in ls): hits.append(('<=',m[1],m[0].strip()+' '+ ' | '.join(ls)))
+        for m in re.finditer(r'(?im)^([^\n]*?(?:fixed this vulnerability in|contained the fix for this vulnerability|expected to fix this vulnerability)[^\n]*?for the following Cisco products):[ \t]*\r?\n',fs):
+            ls=explicit_list(fs[m.end():]); versions=re.findall(r'\b\d+(?:\.\d+){1,5}\b',m[1])
+            if len(versions)==1 and any(scoped_family(row,l) for l in ls):
+                (planned if 'expected to fix' in m[1].lower() else fixes).append(versions[0])
+        for line in fs.splitlines():
+            if scoped_family(row,line) and re.search(r'fixed this vulnerability in|contained the fix for this vulnerability',line,re.I) and not re.search(r'expected|scheduled|will fix',line,re.I):
+                vs=re.findall(r'\b\d+(?:\.\d+){1,5}\b',line)
+                if len(vs)==1: fixes.append(vs[0])
+        # Require explicit per-product list and complete scope for negative findings.
+        if len(hits)==1 and out['vulnerability_status']=='POTENTIALLY_VULNERABLE' and out['reason_code'] not in {'CONFLICTING_PRODUCT_STATUS','UNDER_INVESTIGATION'}:
+            op,v,ev=hits[0]; match=compare_bound(row['firmware'],op,v)
+            out.update(affected_range=op+' '+v,affected_version_max=v,affected_version_max_inclusive=str(op=='<='),hardware_status='MATCHED',hardware_evidence=ev,software_evidence=ev)
+            if match is True or (match is False and 'only products listed' in nn.lower() and v in fixes):
+                out.update(vulnerability_status='VULNERABLE' if match else 'NOT_AFFECTED',software_status='AFFECTED' if match else 'NOT_AFFECTED',reason_code='VERSION_IN_AFFECTED_RANGE' if match else 'VERSION_OUTSIDE_AFFECTED_RANGE',confidence='MEDIUM',evidence_source='Cisco CSAF document.notes',evidence_detail=ev,match_reason='Intervalo explícito e família identificados; configuração por rever' if match else 'Fora do intervalo explícito e correção documentada')
+        if fixes:
+            existing=set(out['fixed_version'].split(' | '))-{''}; combined=existing|set(fixes)
+            out.update(fixed_version=' | '.join(sorted(combined)),fix_available='CONFLICTING' if out['fix_available'] in {'NO','CONFLICTING'} else 'YES',fixed_version_scope='PRODUCT_CANDIDATE',remediation_source=' | '.join(filter(None,[out['remediation_source'],'Cisco CSAF fixed release prose'])))
+        out['planned_fixed_version']=' | '.join(sorted(set(planned)))
+    # CBS350: distinguish explicit hardware family in prose from generic catalog mapping.
+    if row.get('product_family')=='CBS350' and scoped_family(row,vp):
+        out.update(hardware_status='MATCHED',hardware_evidence='Cisco Business 350 Series explicitly named in Vulnerable Products')
+        if out['reason_code']=='PRODUCT_MAPPING_UNRESOLVED':
+            out.update(reason_code='PRODUCT_FAMILY_MATCH_ONLY',match_reason='Família CBS350 explicitamente identificada; firmware/CVE por validar')
+    if single:
+        conditions=[]
+        for line in vp.splitlines():
+            if re.search(r'\b(?:with|when|if|only|requires?)\b.*\b(?:enabled|configured|configuration|active)\b',line,re.I) and len(line)<1200:
+                conditions.append(line.strip())
+        if conditions:
+            out['configuration_requirements']=' | '.join(dict.fromkeys(conditions))
+            if out['configuration_status']!='NOT_REQUIRED': out['configuration_status']='REVIEW_REQUIRED'
+    if out['vulnerability_status']=='NOT_AFFECTED': out['remediation_type']='NO_ACTION_REQUIRED'
+    elif out['fix_available']=='YES' and out['fixed_version'] and out['fixed_version_scope']!='SOFTWARE_RELEASE_CANDIDATE': out['remediation_type']='FIRMWARE_UPDATE'
+    else: out['remediation_type']='NO_FIX_AVAILABLE' if out['fix_available']=='NO' else 'MANUAL_REVIEW'
+    return out
+
+
 def assess(row, doc, cve, advisory, sections=None, csaf_error='', *, emit_debug=True):
     source_label = 'Cisco Advisory HTML'
     notes = note_sections(doc)
@@ -607,6 +726,7 @@ def assess(row, doc, cve, advisory, sections=None, csaf_error='', *, emit_debug=
     if source_label != 'Cisco Advisory HTML':
         for field in ('evidence_source','remediation_source','remediation','workaround'):
             out[field] = out[field].replace('Cisco Advisory HTML',source_label).replace('Cisco HTML',source_label).replace('HTML (advisory geral)',source_label+' (advisory geral)')
+    out = enrich32(row,doc,cve,advisory,out)
     if emit_debug:
         logging.debug('%s %s %s: %s | %s | tables=%d | fixed=%s',row['id'],cve,row['firmware'],out['reason_code'],out['evidence_detail'],len((sections or {}).get('_tables',[])),out['fixed_version'])
     return out
@@ -674,7 +794,7 @@ def scan(client,row,target_cve=None):
 
 
 def main():
-    parser=argparse.ArgumentParser(description='Cisco CVE Finder V3.1 (Cisco sources only)')
+    parser=argparse.ArgumentParser(description='Cisco CVE Finder V3.2 (Cisco sources only)')
     parser.add_argument('--debug',action='store_true')
     parser.add_argument('--device',help='Filter device ID')
     parser.add_argument('--cve',help='Filter CVE ID in output')
